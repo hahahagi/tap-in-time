@@ -91,8 +91,11 @@ function saveConfig(newConfig) {
 // Flag mode CLI argument: node index.js --test
 const isTestMode = process.argv.includes('--test');
 
-// Variabel referensi socket aktif dan daftar cron task
+// Variabel referensi socket aktif, status koneksi, cache grup, dan daftar cron task
 let currentSock = null;
+let isWhatsAppConnected = false;
+let cachedGroups = [];
+let reconnectTimer = null;
 let activeCronJobs = [];
 
 // ============================================================================
@@ -131,7 +134,7 @@ async function sendReminder(type) {
     return;
   }
 
-  if (!currentSock) {
+  if (!isWhatsAppConnected || !currentSock || !currentSock.ws?.isOpen) {
     logger.error('Koneksi WhatsApp belum siap. Tidak dapat mengirim pesan reminder.');
     return;
   }
@@ -246,21 +249,27 @@ function startWebServer() {
 
   // API Status & Current Config
   app.get('/api/status', async (req, res) => {
-    const isConnected = !!(currentSock && currentSock.user);
-    let groups = [];
+    const isConnected = isWhatsAppConnected && !!(currentSock && currentSock.ws?.isOpen);
+    let groups = cachedGroups;
+    let groupError = null;
+
     if (isConnected) {
       try {
         const participating = await currentSock.groupFetchAllParticipating();
         groups = Object.values(participating).map(g => ({ id: g.id, name: g.subject }));
+        cachedGroups = groups;
       } catch (err) {
-        logger.warn('Gagal memuat daftar grup untuk UI: ' + err.message);
+        groupError = err?.message || 'Gagal memuat daftar grup';
+        logger.warn('Gagal memuat daftar grup untuk UI: ' + groupError);
       }
     }
+
     res.json({
       online: isConnected,
-      user: currentSock?.user?.name || currentSock?.user?.id || null,
+      user: isConnected ? (currentSock?.user?.name || currentSock?.user?.id || null) : null,
       config: loadConfig(),
-      groups
+      groups,
+      groupError
     });
   });
 
@@ -279,6 +288,12 @@ function startWebServer() {
 
   // API Tes Kirim Pesan
   app.post('/api/test-send', async (req, res) => {
+    if (!isWhatsAppConnected || !currentSock?.ws?.isOpen) {
+      return res.status(503).json({
+        success: false,
+        error: 'WhatsApp sedang terputus atau masih menghubungkan ulang.'
+      });
+    }
     try {
       await sendReminder('test');
       res.json({ success: true, message: 'Pesan uji coba berhasil dikirim!' });
@@ -296,8 +311,23 @@ function startWebServer() {
 // ============================================================================
 // 6. INISIALISASI KONEKSI BAILEYS & EVENT LISTENERS
 // ============================================================================
+function scheduleReconnect() {
+  if (reconnectTimer) {
+    return;
+  }
+  logger.info('Menyambung ulang secara otomatis dalam 5 detik...');
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startBot().catch((err) => {
+      logger.error({ err }, 'Gagal mencoba menyambung ulang, menjadwalkan ulang...');
+      scheduleReconnect();
+    });
+  }, 5000);
+}
+
 async function startBot() {
   logger.info('Memulai koneksi ke WhatsApp...');
+  isWhatsAppConnected = false;
 
   // Menggunakan multi-file auth state agar sesi tersimpan di disk
   const { state, saveCreds } = await useMultiFileAuthState('auth_info');
@@ -337,16 +367,14 @@ async function startBot() {
 
     // Terputus
     if (connection === 'close') {
+      isWhatsAppConnected = false;
       const statusCode = lastDisconnect?.error?.output?.statusCode;
       const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
 
       logger.warn(`Koneksi terputus! Status Code: ${statusCode || 'Unknown'}. Reconnect: ${shouldReconnect}`);
 
       if (shouldReconnect) {
-        logger.info('Menyambung ulang secara otomatis dalam 5 detik...');
-        setTimeout(() => {
-          startBot();
-        }, 5000);
+        scheduleReconnect();
       } else {
         logger.error('Sesi telah logout/dikeluarkan dari WhatsApp.');
         logger.error('Silakan hapus folder "auth_info", lalu jalankan ulang bot untuk scan QR baru.');
@@ -356,13 +384,15 @@ async function startBot() {
 
     // Berhasil Terhubung
     if (connection === 'open') {
+      isWhatsAppConnected = true;
       logger.info('✅ Koneksi WhatsApp berhasil terhubung (Connection Open)!');
 
-      // Tampilkan daftar semua grup WhatsApp yang diikuti
+      // Tampilkan & cache daftar semua grup WhatsApp yang diikuti
       try {
         logger.info('Mengambil daftar grup WhatsApp yang diikuti akun ini...');
         const groups = await sock.groupFetchAllParticipating();
         const groupList = Object.values(groups);
+        cachedGroups = groupList.map(g => ({ id: g.id, name: g.subject }));
 
         console.log('\n=================================================================');
         console.log(`📋 DAFTAR GRUP WHATSAPP TERDETEKSI (${groupList.length} Grup):`);
@@ -397,9 +427,6 @@ async function startBot() {
         }, 3000);
         return;
       }
-
-      // Aktifkan jadwal pengingat untuk mode operasional normal
-      setupCronJobs();
     }
   });
 }
@@ -415,13 +442,17 @@ process.on('SIGTERM', () => {
   process.exit(0);
 });
 
-// Jalankan Web Server jika bukan mode CLI testing
+// Jalankan Web Server & Jadwal Cron jika bukan mode CLI testing
 if (!isTestMode) {
+  setupCronJobs();
   startWebServer();
 }
 
 // Jalankan Bot
 startBot().catch((err) => {
-  logger.fatal({ err }, 'Kesalahan fatal saat startup bot');
-  process.exit(1);
+  logger.error({ err }, 'Kesalahan saat startup awal bot');
+  if (isTestMode) {
+    process.exit(1);
+  }
+  scheduleReconnect();
 });
